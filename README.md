@@ -94,7 +94,7 @@ python unlock_ui.py
 
 Enter the router password at the SSH prompt. Refresh the router web page when it finishes.
 
-You only need to do this setup once. After future reboots, give the router ~2–3 minutes for the UI unlock script to run.
+You only need to do this setup once. After future reboots, the UI unlock script runs automatically.
 
 Keep `.env` and your backup files private, they contain passwords.
 
@@ -135,7 +135,7 @@ $("#Apply_ID").hide();
 
 [unlock_ui.py](unlock_ui.py) uses the router's `ccctest` tool over SSH to set the live flag to `1`, then reads it back to confirm.
 
-The firmware resets the flag during boot, which is why changing it in a config backup alone didn't work. The script adds a startup block to `/etc/rc.local` that waits 90 seconds and sets it again after each reboot.
+The firmware resets the flag during boot, which is why changing it in a config backup alone didn't work. The script adds a startup block to `/etc/rc.local` that waits 20 seconds and sets it again after each reboot.
 
 ## :raised_hands: Contribute
 

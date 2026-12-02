@@ -69,7 +69,7 @@ trap 'rm -f "$block" "$candidate"' 0
 cat > "$block" <<'UNLOCK_STARTUP'
 # BEGIN_UNLOCK_UI
 (
-    sleep 90
+    sleep 20
 {UNLOCK}
 ) </dev/null > /tmp/unlock-ui.log 2>&1 &
 # END_UNLOCK_UI
@@ -106,7 +106,6 @@ def main():
         f"{username}@{router_ip}", SCRIPT,
     ], check=True)
     print("Refresh the router page to see the unlocked controls.")
-    print("After future reboots, give the router ~2-3 minutes for the UI unlock script to run.")
 
 if __name__ == "__main__":
     main()
