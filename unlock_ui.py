@@ -6,7 +6,7 @@ Unlock the web UI now and after reboot.
 
 import subprocess
 
-from zyxel_backup_restore import get_router_credentials
+from zyxel_backup_restore import extract_router_host, get_router_credentials
 
 REQUEST_UINT8 = """RDMNAME config;
 REQUEST;
@@ -97,13 +97,16 @@ echo 'UI startup script installed.'
 
 def main():
     router_ip, username, _ = get_router_credentials(require_password=False)
+    host = extract_router_host(router_ip)
     subprocess.run([
         "ssh",
         "-o", "HostKeyAlgorithms=+ssh-rsa",
+        "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
+        "-o", "StrictHostKeyChecking=accept-new",
         "-o", "PreferredAuthentications=password",
         "-o", "PasswordAuthentication=yes",
         "-o", "PubkeyAuthentication=no",
-        f"{username}@{router_ip}", SCRIPT,
+        f"{username}@{host}", SCRIPT,
     ], check=True)
     print("Refresh the router page to see the unlocked controls.")
 

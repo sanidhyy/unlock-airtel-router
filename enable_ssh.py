@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from zyxel_backup_restore import ZyxelBackupTool, get_router_credentials
+from zyxel_backup_restore import ZyxelBackupTool, extract_router_host, get_router_credentials
 
 
 def set_value(parent, name, value, **attributes):
@@ -20,12 +20,14 @@ def set_value(parent, name, value, **attributes):
 
 
 def add_ssh_config(router_ip, username, port):
+    host = extract_router_host(router_ip)
     config = Path.home() / ".ssh" / "config"
     entry = f"""Host airtel
-    HostName {router_ip}
+    HostName {host}
     User {username}
     Port {port}
     HostKeyAlgorithms +ssh-rsa
+    PubkeyAcceptedAlgorithms +ssh-rsa
     PreferredAuthentications password
     PasswordAuthentication yes
     PubkeyAuthentication no
@@ -85,7 +87,8 @@ def main():
     set_value(account, "UserLevel", "0", TYPE="uint8", MIN="0", MAX="2")
     set_value(remote, "Enable", "1", TYPE="boolean")
     set_value(ssh, "Interface", "LAN", TYPE="string", LENGTH="64")
-    set_value(ssh, "Port", port, TYPE="uint32", MIN="0", MAX="4294967295")
+    if ssh.find("Port") is not None:
+        set_value(ssh, "Port", port, TYPE="uint32", MIN="0", MAX="4294967295")
     tree.write(edited_xml, encoding="UTF-8", xml_declaration=True, short_empty_elements=False)
 
     if not tool.encrypt_config(str(edited_xml), str(edited_cfg)):
@@ -101,13 +104,15 @@ def main():
         raise SystemExit("Restore failed")
 
     print("\nRestore request submitted.")
-    config_added = add_ssh_config(router_ip, username, port)
+    host = extract_router_host(router_ip)
+    config_added = add_ssh_config(host, username, port)
     print("\nAfter the router reboots, connect with:")
     if config_added:
         print("ssh airtel")
     else:
-        print(f"ssh -p {port} -o HostKeyAlgorithms=+ssh-rsa -o PreferredAuthentications=password "
-              f"-o PasswordAuthentication=yes -o PubkeyAuthentication=no {username}@{router_ip}")
+        print(f"ssh -p {port} -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa "
+              f"-o PreferredAuthentications=password -o PasswordAuthentication=yes "
+              f"-o PubkeyAuthentication=no {username}@{host}")
     print("Use the router account password.")
 
 

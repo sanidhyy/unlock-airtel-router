@@ -199,22 +199,46 @@ import argparse
 import getpass
 import json
 import re
+import socket
+import ssl
 from pathlib import Path
 from typing import Optional
 import urllib.request
 import urllib.parse
+import urllib.error
 import http.cookiejar
 
 # ============================================================================
 # CONFIGURATION CONSTANTS
 # ============================================================================
 
-# Encryption password found in firmware /lib/MSTC/libCmd.so
+# Encryption passwords found in firmware
+# - AOT5221ZY / AOT5222ZY / PMG5617-R20B: /lib/MSTC/libCmd.so
+# - AAP4221ZY (AirFiber IDU, AAP4221ZY_R_1.5): Zyxel EX3310-T0 OEM firmware
 ENCRYPTION_PASSWORD = "EwhJaD44DfprDOs7OXx9jzAtLg5PKtD8"
+AAP4221ZY_ENCRYPTION_PASSWORD = "eqceIcM3cBmbUnysiUw4uG4aVaPE31mh"
+KNOWN_ENCRYPTION_PASSWORDS = [
+    ENCRYPTION_PASSWORD,
+    AAP4221ZY_ENCRYPTION_PASSWORD,
+]
+MODEL_ENCRYPTION_PASSWORDS = {
+    "AAP4221ZY": AAP4221ZY_ENCRYPTION_PASSWORD,
+}
 
 # Default router configuration
 DEFAULT_ROUTER_IP = "192.168.1.1"
 DEFAULT_USERNAME = "admin"
+
+
+def extract_router_host(router_ip: str) -> str:
+    """Return bare hostname/IP from a bare address or HTTP/HTTPS URL."""
+    target = router_ip if '://' in router_ip else f"http://{router_ip}"
+    parsed = urllib.parse.urlsplit(target.rstrip('/'))
+    if not parsed.hostname:
+        raise ValueError("Router must be an IP address or HTTP/HTTPS URL without a path")
+    if ':' in parsed.hostname:
+        return f"[{parsed.hostname}]"
+    return parsed.hostname
 
 def get_router_credentials(require_password=True):
     """Read .env and prompt for any missing router details"""
@@ -340,21 +364,67 @@ class ZyxelBackupTool:
         Initialize the Zyxel Backup Tool
 
         Args:
-            router_ip: IP address or HTTP URL (bare addresses use HTTP)
+            router_ip: IP address or HTTP/HTTPS URL (bare addresses auto-detect HTTP/HTTPS)
         """
+        self._explicit_scheme = '://' in router_ip
+        self._scheme_resolved = self._explicit_scheme
         self.base_url = (
-            router_ip if '://' in router_ip else f"http://{router_ip}"
+            router_ip if self._explicit_scheme else f"http://{router_ip}"
         ).rstrip('/')
         parsed_url = urllib.parse.urlsplit(self.base_url)
-        if (parsed_url.scheme != 'http' or not parsed_url.hostname
+        if (parsed_url.scheme not in ('http', 'https') or not parsed_url.hostname
                 or parsed_url.username is not None or parsed_url.password is not None
                 or parsed_url.path or parsed_url.query or parsed_url.fragment):
-            raise ValueError("Router must be an IP address or HTTP URL without a path")
+            raise ValueError("Router must be an IP address or HTTP/HTTPS URL without a path")
 
         self.cookie_jar = http.cookiejar.CookieJar()
+        self.encryption_password = ENCRYPTION_PASSWORD
+        # Support HTTPS with self-signed certificates (common on routers)
+        ssl_context = ssl.create_default_context()
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
+        https_handler = urllib.request.HTTPSHandler(context=ssl_context)
         self.opener = urllib.request.build_opener(
+            https_handler,
             urllib.request.HTTPCookieProcessor(self.cookie_jar)
         )
+
+    @staticmethod
+    def _is_port_open(host: str, port: int, timeout: float = 1.5) -> bool:
+        """Check whether TCP port is accepting connections."""
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    def _resolve_scheme(self):
+        """Auto-detect HTTP vs HTTPS when initialized with a bare IP/hostname."""
+        if self._scheme_resolved:
+            return
+        parsed = urllib.parse.urlsplit(self.base_url)
+        host = parsed.hostname
+        if not host:
+            self._scheme_resolved = True
+            return
+        if parsed.port is not None:
+            self._scheme_resolved = True
+            return
+        if not self._is_port_open(host, 80) and self._is_port_open(host, 443):
+            self.base_url = f"https://{parsed.netloc}"
+        self._scheme_resolved = True
+
+    def _detect_model_encryption_key(self):
+        """Best-effort detection of router model to select matching encryption key."""
+        try:
+            home_html = self._make_request(f"{self.base_url}/").decode('utf-8', errors='ignore')
+            match = re.search(r'<div[^>]+class=["\']model-name["\'][^>]*>([^<]+)</div>', home_html)
+            if match:
+                model = match.group(1).strip()
+                if model in MODEL_ENCRYPTION_PASSWORDS:
+                    self.encryption_password = MODEL_ENCRYPTION_PASSWORDS[model]
+        except Exception:
+            pass
 
     def _calculate_md5(self, data: str) -> str:
         """
@@ -418,6 +488,7 @@ class ZyxelBackupTool:
             if tool.login("admin", "mypassword"):
                 print("Login successful!")
         """
+        self._resolve_scheme()
         Logger.header("Logging into Router")
         Logger.info(f"Router: {self.base_url}")
         Logger.info(f"Username: {username}")
@@ -426,7 +497,16 @@ class ZyxelBackupTool:
             # Get login page and extract SID
             Logger.info("Fetching login page...")
             login_url = f"{self.base_url}/cgi-bin/login_advance.cgi"
-            login_page = self._make_request(login_url).decode('utf-8', errors='ignore')
+            try:
+                login_page = self._make_request(login_url).decode('utf-8', errors='ignore')
+            except (urllib.error.URLError, OSError):
+                if not self._explicit_scheme and self.base_url.startswith("http://"):
+                    self.base_url = "https://" + self.base_url[len("http://"):]
+                    Logger.info(f"Retrying over HTTPS: {self.base_url}")
+                    login_url = f"{self.base_url}/cgi-bin/login_advance.cgi"
+                    login_page = self._make_request(login_url).decode('utf-8', errors='ignore')
+                else:
+                    raise
 
             # Extract SID from JavaScript: var sid = 'XXXXXXXX'
             sid_match = re.search(r"var sid = '([^']+)'", login_page)
@@ -467,6 +547,7 @@ class ZyxelBackupTool:
                     break
 
             if session_cookie:
+                self._detect_model_encryption_key()
                 Logger.success("Login successful!")
                 return True
             else:
@@ -540,7 +621,7 @@ class ZyxelBackupTool:
             return False
 
     def decrypt_backup(self, input_file: str, output_file: str,
-                      password: str = ENCRYPTION_PASSWORD) -> bool:
+                      password: Optional[str] = None) -> bool:
         """
         Decrypt backup file using OpenSSL AES-256-CBC
 
@@ -555,7 +636,7 @@ class ZyxelBackupTool:
         Args:
             input_file: Path to encrypted backup file
             output_file: Path to save decrypted XML file
-            password: Encryption password (default: hardcoded password from firmware)
+            password: Encryption password (default: auto-detect from known firmware keys)
 
         Returns:
             True if decryption successful, False otherwise
@@ -578,42 +659,49 @@ class ZyxelBackupTool:
             if header != b'Salted__':
                 Logger.warning("File does not appear to be OpenSSL encrypted (no 'Salted__' header)")
 
+        candidates = [password] if password is not None else KNOWN_ENCRYPTION_PASSWORDS
+
         try:
             # Decrypt using OpenSSL
             Logger.info("Decrypting...")
-            cmd = [
-                'openssl', 'aes-256-cbc',
-                '-md', 'MD5',
-                '-k', password,
-                '-d',
-                '-in', input_file,
-                '-out', output_file
-            ]
+            for idx, candidate_pw in enumerate(candidates):
+                cmd = [
+                    'openssl', 'aes-256-cbc',
+                    '-md', 'MD5',
+                    '-k', candidate_pw,
+                    '-d',
+                    '-in', input_file,
+                    '-out', output_file
+                ]
 
-            result = subprocess.run(cmd, capture_output=True, text=True)
+                result = subprocess.run(cmd, capture_output=True, text=True)
 
-            # Check for errors (ignore deprecation warnings)
-            if result.returncode != 0 and 'bad decrypt' in result.stderr:
-                Logger.error("Decryption failed! Wrong password or corrupted file.")
+                # Verify output is valid XML (only accept clean decrypts)
+                if result.returncode == 0 and os.path.exists(output_file) and os.path.getsize(output_file) > 0:
+                    with open(output_file, 'r', errors='ignore') as f:
+                        first_line = f.readline().strip()
+                        if first_line.startswith('<?xml'):
+                            size = os.path.getsize(output_file)
+                            with open(output_file, 'r', errors='ignore') as f:
+                                lines = len(f.readlines())
+                            self.encryption_password = candidate_pw
+                            Logger.success("Decryption successful!")
+                            Logger.info(f"Output file: {output_file} ({size} bytes, {lines} lines)")
+                            return True
+
+                if os.path.exists(output_file):
+                    os.remove(output_file)
+
+                if idx < len(candidates) - 1:
+                    continue
+                if result.returncode != 0 and 'bad decrypt' in result.stderr:
+                    Logger.error("Decryption failed! Wrong password or corrupted file.")
+                else:
+                    Logger.error("Decrypted file is not XML (decryption may have failed)")
                 return False
 
-            # Verify output is valid XML
-            if os.path.exists(output_file) and os.path.getsize(output_file) > 0:
-                with open(output_file, 'r') as f:
-                    first_line = f.readline().strip()
-                    if first_line.startswith('<?xml'):
-                        size = os.path.getsize(output_file)
-                        with open(output_file, 'r') as f:
-                            lines = len(f.readlines())
-                        Logger.success("Decryption successful!")
-                        Logger.info(f"Output file: {output_file} ({size} bytes, {lines} lines)")
-                        return True
-                    else:
-                        Logger.error("Decrypted file is not XML (decryption may have failed)")
-                        return False
-            else:
-                Logger.error("Decryption failed!")
-                return False
+            Logger.error("Decryption failed!")
+            return False
 
         except FileNotFoundError:
             Logger.error("OpenSSL not found! Please install OpenSSL.")
@@ -623,7 +711,7 @@ class ZyxelBackupTool:
             return False
 
     def encrypt_config(self, input_file: str, output_file: str,
-                      password: str = ENCRYPTION_PASSWORD) -> bool:
+                      password: Optional[str] = None) -> bool:
         """
         Encrypt configuration file using OpenSSL AES-256-CBC
 
@@ -638,7 +726,7 @@ class ZyxelBackupTool:
         Args:
             input_file: Path to XML configuration file
             output_file: Path to save encrypted backup file
-            password: Encryption password (default: hardcoded password from firmware)
+            password: Encryption password (default: key detected during decryption or ENCRYPTION_PASSWORD)
 
         Returns:
             True if encryption successful, False otherwise
@@ -649,6 +737,8 @@ class ZyxelBackupTool:
         Example:
             tool.encrypt_config("config-edited.xml", "config-edited.cfg")
         """
+        if password is None:
+            password = self.encryption_password
         Logger.header("Encrypting Configuration File")
         Logger.info(f"Input: {input_file}")
         Logger.info(f"Output: {output_file}")
@@ -778,10 +868,16 @@ class ZyxelBackupTool:
             body.append(b'Content-Type: application/octet-stream')
             body.append(b'')
             body.append(file_data)
-            body.append(f'--{boundary}'.encode())
-            body.append(b'Content-Disposition: form-data; name="postflag"')
-            body.append(b'')
-            body.append(b'1')
+            for field_name, field_val in [
+                (b"restoreFlag", b"2"),
+                (b"postflag", b"1"),
+                (b"HTML_HEADER_TYPE", b"1"),
+                (b"act", b"1"),
+            ]:
+                body.append(f'--{boundary}'.encode())
+                body.append(b'Content-Disposition: form-data; name="' + field_name + b'"')
+                body.append(b'')
+                body.append(field_val)
             body.append(f'--{boundary}--'.encode())
             body.append(b'')
 
@@ -848,14 +944,14 @@ For detailed documentation, see the header comments in this script.
     parser.add_argument('command', choices=['download', 'decrypt', 'encrypt', 'restore'], help='Command to execute')
 
     parser.add_argument('-r', '--router', default=DEFAULT_ROUTER_IP,
-                       help=f'Router IP or HTTP URL (default: http://{DEFAULT_ROUTER_IP})')
+                       help=f'Router IP or HTTP/HTTPS URL (default: {DEFAULT_ROUTER_IP})')
     parser.add_argument('-u', '--username', default=DEFAULT_USERNAME,
                        help=f'Router username (default: {DEFAULT_USERNAME})')
     parser.add_argument('-p', '--password', help='Router password')
     parser.add_argument('-i', '--input', help='Input file path')
     parser.add_argument('-o', '--output', help='Output file path')
-    parser.add_argument('-k', '--key', default=ENCRYPTION_PASSWORD,
-                       help='Encryption password (default: hardcoded password from firmware)')
+    parser.add_argument('-k', '--key', default=None,
+                       help='Encryption password (default: auto-detect for decrypt, firmware default for encrypt)')
 
     args = parser.parse_args()
 
